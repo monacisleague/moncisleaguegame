@@ -281,7 +281,7 @@ function preparaPartita() {
         matchball: false, target: 0,
         nIn: 1, celebraT: 0, shootT: 0, fineDopoGol: false,
         shoot: null, risultato: null, ripresa: null,
-        so: null, ripartenza: null, inCorsa: false, subisce: null
+        so: null, ripartenza: null, inCorsa: false, subisce: null, punizione: null
     };
     setGiocatoriInCampo(1, true);
     avviaCorsa();               // 1 contro 1: partono dalle aree di rigore e corrono verso la palla al centro
@@ -421,6 +421,7 @@ function aggiornaPartita(dt) {
     }
     if (p.fase !== 'gioco') return;
     if (p.so && p.so.attivo) { aggiornaShootout(dt); return; }
+    if (p.punizione) { p.punizione.t -= dt; if (p.punizione.t <= 0) p.punizione = null; }
     if (p.ripartenza) {
         // conto alla rovescia prima della corsa verso la palla: il cronometro è fermo
         p.ripartenza.t -= dt;
@@ -561,11 +562,12 @@ function disegnaGiocatore(g, squadra) {
 // --- DIFFICOLTÀ: parametri degli avversari (i tuoi compagni giocano sempre a livello MEDIO) ---
 // Portiere: esce = quanto può uscire dalla linea di porta (px; l'area piccola arriva a 20),
 // raggio = quanto lontano arriva a parare, velP = velocità, uscita = probabilità di togliere la palla all'attaccante,
-// reazione = frame che il portiere impiega a muoversi dopo che parte un tiro
+// reazione = frame che il portiere impiega a muoversi dopo che parte un tiro,
+// fallo = probabilità che un contrasto mancato sia fallo (più alta se si entra da dietro)
 const DIFFICOLTA = {
-    FACILE:    { vel: 0.85, press: 75,  parata: 0.30, contrasto: 0.25, errore: 0.30, penso: 30, esce: 20, raggio: 10, velP: 0.95, uscita: 0.08, reazione: 16 },
-    MEDIO:     { vel: 1.05, press: 110, parata: 0.55, contrasto: 0.45, errore: 0.16, penso: 16, esce: 26, raggio: 12, velP: 1.10, uscita: 0.16, reazione: 10 },
-    DIFFICILE: { vel: 1.25, press: 150, parata: 0.80, contrasto: 0.65, errore: 0.07, penso: 8,  esce: 34, raggio: 14, velP: 1.30, uscita: 0.26, reazione: 5 }
+    FACILE:    { vel: 0.85, press: 75,  parata: 0.30, contrasto: 0.25, errore: 0.30, penso: 30, esce: 20, raggio: 10, velP: 0.95, uscita: 0.08, reazione: 16, fallo: 0.035 },
+    MEDIO:     { vel: 1.05, press: 110, parata: 0.55, contrasto: 0.45, errore: 0.16, penso: 16, esce: 26, raggio: 12, velP: 1.10, uscita: 0.16, reazione: 10, fallo: 0.025 },
+    DIFFICILE: { vel: 1.25, press: 150, parata: 0.80, contrasto: 0.65, errore: 0.07, penso: 8,  esce: 34, raggio: 14, velP: 1.30, uscita: 0.26, reazione: 5, fallo: 0.015 }
 };
 function parametriIA(sq) {
     if (sq === squadraOspite) return DIFFICOLTA[difficoltaInUso || gameState.difficulty] || DIFFICOLTA.MEDIO;
@@ -735,6 +737,7 @@ function calcia(p, vx, vy) {
     p.dir = direzioneVerso(vx, vy);
     p.mx = vx / Math.hypot(vx, vy);
     p.my = vy / Math.hypot(vx, vy);
+    if (partita && partita.punizione) partita.punizione = null;       // la punizione è stata battuta
     // shootout: il tiro è partito
     if (partita && partita.so && partita.so.attivo && partita.so.fase === 'tiro' && p === partita.so.tiratore && !partita.so.tiroFatto) {
         partita.so.tiroFatto = true;
@@ -888,6 +891,11 @@ function aggiornaGiocatoreIA(p, sq) {
     if (p.calcioT > 0) p.calcioT--;
     if (p.contrT > 0) p.contrT--;
     const mio = palla.titolare === p;
+    if (partita.punizione && sq !== partita.punizione.sq && p.ruolo !== 'POR') {
+        p.inMovimento = false;
+        p.dir = direzioneVerso(partita.punizione.bx - p.x, partita.punizione.by - p.y);
+        return;
+    }
 
     const tiraloShootout = partita.so && partita.so.attivo && partita.so.tiratore === p;
     if (p.ruolo === 'POR' && !tiraloShootout) { aggiornaPortiere(p, sq, par, mio); return; }
@@ -993,12 +1001,9 @@ function aggiornaGiocatoreIA(p, sq) {
     if (rango === 0 && (distPalla < par.press * 1.3 || partita.inCorsa)) {
         // pressing e contrasto
         if (titolare && titolare.ruolo !== 'POR' && distPalla < 12 && p.contrT <= 0 && titolare.stun <= 0) {
-            p.contrT = 45;
+            p.contrT = 70;
             p.calcioT = 8;
-            if (Math.random() < par.contrasto && !(titolare.dribT > 0)) {
-                titolare.stun = 25;
-                prendiPalla(p);
-            }
+            tentaContrasto(p, titolare, par.contrasto, par.fallo);
         }
         muoviVerso(p, rif.x, rif.y, par.vel);
         return;
@@ -1107,6 +1112,7 @@ function eseguiRipresa() {
     partita.ripresa = null;
     const giocatori = inCampo(r.sq);
     let tiratore = r.tipo === 'fondo' ? giocatori.find(p => p.ruolo === 'POR') : null;
+    if (r.tipo === 'punizione' && r.tiratore && r.tiratore.stato === 'dentro') tiratore = r.tiratore;     // batte chi ha subito il fallo
     if (!tiratore) {
         const altri = giocatori.filter(p => p.ruolo !== 'POR');
         const lista = altri.length ? altri : giocatori;
@@ -1115,8 +1121,9 @@ function eseguiRipresa() {
     }
     if (!tiratore) { mettiPallaAlCentro(); return; }
     tiratore.x = r.px; tiratore.y = r.py;
-    // guarda verso il campo
-    const dx = centroX - tiratore.x, dy = centroY - tiratore.y;
+    // guarda verso il campo (alla punizione, verso la porta avversaria)
+    const verso = r.tipo === 'punizione' ? portaAvversaria(r.sq) : { x: centroX, y: centroY };
+    const dx = verso.x - tiratore.x, dy = verso.y - tiratore.y;
     const l = Math.hypot(dx, dy) || 1;
     tiratore.mx = dx / l; tiratore.my = dy / l;
     tiratore.dir = direzioneVerso(dx, dy);
@@ -1128,6 +1135,10 @@ function eseguiRipresa() {
     palla.tiroX = tiratore.x; palla.tiroY = tiratore.y;
     palla.ultimaSq = r.sq;
     if (tiratore.ruolo === 'POR') tiratore.tenutaT = r.sq === squadraCasa ? 300 : 60;
+    if (r.tipo === 'punizione') {
+        allontanaAvversari(r.sq, r.bx, r.by);
+        partita.punizione = { sq: r.sq, bx: r.bx, by: r.by, t: 4, tiratore: tiratore };      // gli avversari restano fermi finché non si batte
+    }
 }
 
 // --- PALLONE: fisica, gol e raccolta ---
@@ -1279,12 +1290,7 @@ function aggiornaGiocoDiProva() {
             if (titolare && squadraDi(titolare) !== squadraCasa && titolare.ruolo !== 'POR' &&
                 Math.hypot(titolare.x - g.x, titolare.y - g.y) < 14) {
                 g.calcioT = 8;
-                if (Math.random() < 0.55 && !(titolare.dribT > 0)) {
-                    titolare.stun = 25;
-                    prendiPalla(g);
-                } else {
-                    g.stun = 12;
-                }
+                tentaContrasto(g, titolare, 0.55, DIFFICOLTA.MEDIO.fallo);
             }
         }
     }
@@ -1296,6 +1302,23 @@ function aggiornaGiocoDiProva() {
             aggiornaGiocatoreIA(p, sq);
         });
     });
+
+    // barriera della punizione: finisce se chi batte si allontana; il tuo giocatore che difende non può avvicinarsi al punto
+    if (partita.punizione) {
+        const pu = partita.punizione;
+        if (!pu.tiratore || pu.tiratore.stato !== 'dentro' || Math.hypot(pu.tiratore.x - pu.bx, pu.tiratore.y - pu.by) > 30) {
+            partita.punizione = null;
+        } else if (pu.sq !== squadraCasa && g.stato === 'dentro' && g.ruolo !== 'POR') {
+            let dx = g.x - pu.bx, dy = g.y - pu.by;
+            let d = Math.hypot(dx, dy);
+            if (d < DISTANZA_BARRIERA - 4) {
+                if (d < 1) { dx = 0; dy = 1; d = 1; }
+                g.x = pu.bx + (dx / d) * (DISTANZA_BARRIERA - 4);
+                g.y = pu.by + (dy / d) * (DISTANZA_BARRIERA - 4);
+                limitaInCampo(g);
+            }
+        }
+    }
 
     aggiornaPalla();
 }
@@ -2249,7 +2272,7 @@ function preparaTiroShootout() {
     so.sq = squadraDelTurno(so);
     const avv = avversariDi(so.sq);
     const slot = ORDINE_SHOOTOUT[Math.floor(so.turno / 2) % ORDINE_SHOOTOUT.length];
-    so.tiratore = so.sq.giocatori.find(q => q.slot === slot);
+    so.tiratore = (so.tiratoreFisso && so.tiratoreFisso.stato !== undefined) ? so.tiratoreFisso : so.sq.giocatori.find(q => q.slot === slot);
     so.portiere = avv.giocatori.find(q => q.slot === 0);
     [squadraCasa, squadraOspite].forEach(sq => sq.giocatori.forEach(q => { q.stato = 'fuori'; }));
     mettiPallaAlCentro();                   // azzera anche gli stati dei giocatori
@@ -2267,6 +2290,7 @@ function preparaTiroShootout() {
     camera.x = clamp(palla.x - VIEW_W / 2, 0, WORLD_W - VIEW_W);
     camera.y = clamp(palla.y - (VIEW_H - margineComandi) / 2, 0, WORLD_H - VIEW_H + margineComandi);
     const numero = Math.floor(so.turno / 2) + 1;
+    if (so.tipo === 'fallo') { mostraBanner('FALLO! SHOOTOUT PER ' + abbreviazione(so.sq.nome), 1.8, true); return; }
     mostraBanner('TIRA ' + abbreviazione(so.sq.nome) + ' ' + (numero <= SHOOTOUT_TIRI ? numero + '/' + SHOOTOUT_TIRI : 'AD OLTRANZA'), 1.6, true);
 }
 
@@ -2346,7 +2370,7 @@ function aggiornaShootout(dt) {
     }
     if (so.fase === 'esito') {
         so.t -= dt;
-        if (so.t <= 0) prossimoTiro();
+        if (so.t <= 0) { if (so.tipo === 'fallo') concludiShootoutFallo(); else prossimoTiro(); }
         return;
     }
     if (so.fase === 'fine') {
@@ -2362,6 +2386,16 @@ function aggiornaShootout(dt) {
 let hudSOCache = '';
 function aggiornaHudShootout() {
     const so = partita.so;
+    if (so.tipo === 'fallo') {
+        // shootout per un fallo: il punteggio resta quello della partita
+        const chiaveF = 'f' + partita.golCasa + '-' + partita.golOsp;
+        if (chiaveF === hudSOCache) return;
+        hudSOCache = chiaveF;
+        hudPunteggio.textContent = abbreviazione(squadraCasa.nome) + ' ' + partita.golCasa + ' - ' + partita.golOsp + ' ' + abbreviazione(squadraOspite.nome) + '  ' + Math.min(MIN_FINE, Math.floor(partita.minuto)) + "'";
+        hudStato.textContent = 'SHOOTOUT FALLO';
+        hudSO.textContent = '';
+        return;
+    }
     const { gc, go } = conteggioShootout(so);
     const riga = (tiri, sq) => abbreviazione(sq.nome) + ' ' + tiri.map(x => (x ? '\u25CF' : '\u25CB')).join('') +
         '\u00B7'.repeat(Math.max(0, SHOOTOUT_TIRI - tiri.length));
@@ -2384,4 +2418,123 @@ function disegnaTempi() {
     if (so && so.attivo && so.fase === 'tiro' && !so.tiroFatto) {
         testoCentrato(Math.max(0, so.t).toFixed(1), Math.round(VIEW_H * 0.16), 18, so.t < 1.5 ? '#ff4040' : '#ffffff');
     }
+}
+
+
+// =====================================================================
+// FALLI
+// Un contrasto mancato può essere fallo (più probabile se si entra da dietro).
+// - 1 contro 1: shootout per chi ha subito il fallo (se segna vale come un gol normale)
+// - da 2 contro 2 in su: punizione per chi ha subito il fallo
+// =====================================================================
+const MOLTIPLICATORE_DA_DIETRO = 2.5;      // il fallo è più probabile se il difensore entra da dietro
+const DISTANZA_BARRIERA = 46;              // alla punizione gli avversari stanno ad almeno questa distanza
+
+// Esito: 'rubata' (palla recuperata), 'mancata' (contrasto fallito senza fallo) oppure 'fallo'
+function tentaContrasto(difensore, chiHaLaPalla, probSuccesso, probFalloBase) {
+    if (chiHaLaPalla.dribT > 0) {                 // dribbling in corso: viene scartato, nessun fallo
+        difensore.stun = 12;
+        return 'mancata';
+    }
+    if (Math.random() < probSuccesso) {
+        chiHaLaPalla.stun = 25;
+        prendiPalla(difensore);
+        return 'rubata';
+    }
+    // contrasto mancato: il difensore sta dietro a chi corre con la palla?
+    const dx = difensore.x - chiHaLaPalla.x, dy = difensore.y - chiHaLaPalla.y;
+    const l = Math.hypot(dx, dy) || 1;
+    const hl = Math.hypot(chiHaLaPalla.mx, chiHaLaPalla.my) || 1;
+    const dietro = (dx / l) * (chiHaLaPalla.mx / hl) + (dy / l) * (chiHaLaPalla.my / hl) < -0.2;
+    const pf = Math.min(0.8, probFalloBase * (dietro ? MOLTIPLICATORE_DA_DIETRO : 1));
+    if (Math.random() < pf) {
+        avviaFallo(difensore, chiHaLaPalla);
+        return 'fallo';
+    }
+    difensore.stun = 12;
+    return 'mancata';
+}
+
+function avviaFallo(fallosa, subito) {
+    const p = partita;
+    if (!p.falli) p.falli = { casa: 0, ospite: 0 };
+    p.falli[squadraDi(fallosa) === squadraCasa ? 'casa' : 'ospite']++;
+    if (p.nIn === 1) avviaShootoutFallo(squadraDi(subito), subito);
+    else avviaPunizione(squadraDi(subito), subito, subito.x, subito.y);
+}
+
+// Punizione: batte chi ha subito il fallo, gli avversari si allontanano dalla palla
+function avviaPunizione(sq, subito, x, y) {
+    const bx = clamp(x, campo.x + 8, campo.x + campo.width - 8);
+    const by = clamp(y, campo.y + 10, campo.y + campo.height - 10);
+    partita.ripresa = { tipo: 'punizione', sq: sq, bx: bx, by: by, px: bx, py: by, t: 55, tiratore: subito };
+    palla.titolare = null;
+    palla.vx = 0; palla.vy = 0;
+    palla.x = bx; palla.y = by;
+    azioniCoda.length = 0;
+    mostraBanner('FALLO - PUNIZIONE', 1.3, false);
+}
+
+function allontanaAvversari(sq, bx, by) {
+    const lato = avversariDi(sq);
+    inCampo(lato).forEach(q => {
+        if (q.ruolo === 'POR') return;                              // il portiere resta in porta
+        let dx = q.x - bx, dy = q.y - by;
+        let d = Math.hypot(dx, dy);
+        if (d >= DISTANZA_BARRIERA) return;
+        if (d < 1) { dx = 0; dy = lato === squadraCasa ? 1 : -1; d = 1; }
+        q.x = bx + (dx / d) * DISTANZA_BARRIERA;
+        q.y = by + (dy / d) * DISTANZA_BARRIERA;
+        limitaInCampo(q);
+        q.inMovimento = false;
+        q.dir = direzioneVerso(bx - q.x, by - q.y);
+    });
+}
+
+// Shootout per un fallo (1 contro 1): un solo tiro dal dischetto del centrocampo contro il portiere avversario
+function avviaShootoutFallo(sqTira, tiratore) {
+    const p = partita;
+    p.ripresa = null;
+    p.so = {
+        attivo: true, tipo: 'fallo', primo: sqTira, tiri: { casa: [], ospite: [] },
+        turno: 0, fase: 'attesa', t: 2,
+        sq: null, tiratore: null, tiratoreFisso: tiratore, portiere: null, tiroFatto: false, esitoT: 0, vincitore: null,
+        nInOriginale: p.nIn
+    };
+    p.nIn = 4;                                // durante lo shootout i tiri valgono da qualsiasi punto
+    hudSOCache = '';
+    preparaTiroShootout();
+}
+
+function concludiShootoutFallo() {
+    const p = partita, so = p.so;
+    const gol = so.tiri[so.sq === squadraCasa ? 'casa' : 'ospite'][0];
+    so.attivo = false;
+    hudSO.textContent = '';
+    hudSOCache = '';
+    p.nIn = so.nInOriginale;
+    p.so = null;
+    setGiocatoriInCampo(p.nIn, true);
+    mettiPallaAlCentro();
+    if (gol) {
+        golRilevato(so.sq === squadraCasa, true);                 // vale come un gol normale (con le sue regole e la sua ripartenza)
+    } else {
+        // tiro sbagliato: rimessa dal fondo per chi difendeva
+        const difende = avversariDi(so.sq);
+        if (p.nIn === 1) ripartenzaDalFondo(difende);
+        else ripartenzaPortiere(difende);
+    }
+}
+
+// Rimessa dal fondo battuta dal portiere (se è in campo)
+function ripartenzaPortiere(sq) {
+    const gk = inCampo(sq).find(q => q.ruolo === 'POR');
+    if (!gk) { ripartenzaDalFondo(sq); return; }
+    const su = sq === squadraCasa;
+    const f = formazioneDi(sq)[0];
+    mettiGiocatore(gk, f.x, f.y, su ? -1 : 1);
+    palla.x = f.x; palla.y = f.y + (su ? -7 : 7); palla.vx = 0; palla.vy = 0; palla.blocco = 0;
+    prendiPalla(gk);
+    gk.tenutaT = su ? 300 : 60;
+    palla.tiroX = gk.x; palla.tiroY = gk.y; palla.ultimaSq = sq;
 }
