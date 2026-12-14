@@ -160,6 +160,7 @@ let jInizio = 0;                // da quando tieni premuto J (passaggio)
 const azioniCoda = [];          // azioni premute, eseguite al prossimo aggiornamento
 let inPausa = false;             // partita in pausa (menu aperto)
 let modalitaGioco = 'amichevole';   // 'amichevole' oppure 'campionato'
+let carteInGioco = null;         // carte pescate prima della partita: { utente, avversario }
 let configPartita = null;       // nel campionato: { casa, ospite, diff } della partita da giocare
 let difficoltaInUso = null;     // difficoltà della partita in corso
 let kInizio = 0;                // da quando tieni premuto TIRO sul telefono (serve per la potenza)
@@ -203,6 +204,7 @@ function creaGiocatori(formazione, dirIniziale) {
 
 // Quanti giocatori per squadra sono in campo al minuto attuale
 function giocatoriPerSquadra() {
+    if (partita.ruotaN && !partita.matchball) return partita.ruotaN;      // durante la Ruota vale la modalità uscita dalla ruota
     const m = partita.minuto;
     if (!partita.matchball) {
         if (m < 1) return 1;
@@ -219,8 +221,9 @@ function giocatoriPerSquadra() {
 
 // Porta in campo (o fa uscire) i giocatori. immediato = senza camminata (inizio e dopo i gol)
 function setGiocatoriInCampo(n, immediato) {
-    const slotInCampo = ORDINE_ENTRATA.slice(0, n);
-    [[squadraCasa, FORMAZIONE_CASA, -12], [squadraOspite, FORMAZIONE_OSPITE, campo.width + 12]].forEach(([sq, form, lato]) => {
+    const sel = (partita && partita.ruotaN === n && partita.selezioneRuota) ? partita.selezioneRuota : null;   // durante la Ruota giocano i giocatori sorteggiati
+    [[squadraCasa, FORMAZIONE_CASA, -12, 'casa'], [squadraOspite, FORMAZIONE_OSPITE, campo.width + 12, 'ospite']].forEach(([sq, form, lato, chiave]) => {
+        const slotInCampo = sel ? sel[chiave] : ORDINE_ENTRATA.slice(0, n);
         sq.giocatori.forEach(p => {
             const deveEssere = slotInCampo.includes(p.slot);
             const bordoX = campo.x + lato;
@@ -281,7 +284,9 @@ function preparaPartita() {
         matchball: false, target: 0,
         nIn: 1, celebraT: 0, shootT: 0, fineDopoGol: false,
         shoot: null, risultato: null, ripresa: null,
-        so: null, ripartenza: null, inCorsa: false, subisce: null, punizione: null
+        so: null, ripartenza: null, inCorsa: false, subisce: null, punizione: null,
+        ruotaN: 0, selezioneRuota: null, attesaRuota: false,
+        carte: carteInGioco ? { utente: carteInGioco.utente, avversario: carteInGioco.avversario, usataUtente: false, usataAvversario: false } : null
     };
     setGiocatoriInCampo(1, true);
     avviaCorsa();               // 1 contro 1: partono dalle aree di rigore e corrono verso la palla al centro
@@ -317,7 +322,7 @@ function zonaTiroValida(sq, x, y) {
     const n = partita.nIn;
     if (n >= 4) return true;
     const attaccaSu = sq === squadraCasa;   // la tua squadra attacca verso l'alto
-    if (n === 1) {
+    if (n === 1 || partita.ruotaN) {          // 1 contro 1 e Ruota (Mondialito): si segna solo da dentro l'area avversaria
         const inAreaX = Math.abs(x - centroX) <= 72;
         return attaccaSu ? (inAreaX && y < campo.y + 56) : (inAreaX && y > campo.y + campo.height - 56);
     }
@@ -421,6 +426,7 @@ function aggiornaPartita(dt) {
     }
     if (p.fase !== 'gioco') return;
     if (p.so && p.so.attivo) { aggiornaShootout(dt); return; }
+    if (p.attesaRuota) return;                        // si sta girando la ruota: il tempo è fermo
     if (p.punizione) { p.punizione.t -= dt; if (p.punizione.t <= 0) p.punizione = null; }
     if (p.ripartenza) {
         // conto alla rovescia prima della corsa verso la palla: il cronometro è fermo
@@ -436,11 +442,16 @@ function aggiornaPartita(dt) {
     if (!p.matchball) {
         if (prima < MIN_GOL_DOPPIO && m >= MIN_GOL_DOPPIO) { p.golDoppio = true; mostraBanner('GOL DOPPIO!', 2, true); }
         if (prima < MIN_RUOTA_INIZIO && m >= MIN_RUOTA_INIZIO) {
+            // 20': compare la ruota, il tempo resta fermo finché non gira
             p.golDoppio = false; p.ruota = true;
-            mostraBanner('LA RUOTA', 2.5, true);     // PROVVISORIO: la Ruota è ancora da definire
+            p.minuto = MIN_RUOTA_INIZIO;
+            p.attesaRuota = true;
+            mostraRuota();
+            return;
         }
         if (prima < MIN_RUOTA_FINE && m >= MIN_RUOTA_FINE) {
             p.ruota = false;
+            terminaRuota();                              // si torna in 4 contro 4 con i portieri al loro posto
             mostraBanner('4 CONTRO 4', 1.5);
             // si riparte in 4 contro 4: in parità tutti corrono verso la palla dalle aree, altrimenti batte la squadra che sta perdendo
             if (p.golCasa === p.golOsp) avviaCorsa();
@@ -1185,6 +1196,7 @@ function aggiornaGiocoDiProva() {
     if (partita.fase !== 'gioco') return;
     if (partita.so && partita.so.attivo && partita.so.fase !== 'tiro') { azioniCoda.length = 0; return; }
     if (partita.ripartenza) { azioniCoda.length = 0; return; }
+    if (partita.attesaRuota) { azioniCoda.length = 0; return; }
     if (partita.ripresa) {
         // breve pausa prima della ripresa (il cronometro continua)
         azioniCoda.length = 0;
@@ -1548,13 +1560,15 @@ btnPrevDiff.addEventListener('click', () => {
 });
 
 btnStartMatch.addEventListener('click', () => {
-    modalitaGioco = 'amichevole';
-    configPartita = null;
-    teamSelectScreen.classList.add('hidden');
-    gameplayScreen.classList.remove('hidden');
-    preparaPartita();
-    matchInfo.textContent = `${gameState.selectedTeam} | ${gameState.difficulty}`;
-    avviaLoop();
+    mostraSceltaCarte(() => {                 // prima della partita si sceglie la carta
+        modalitaGioco = 'amichevole';
+        configPartita = null;
+        teamSelectScreen.classList.add('hidden');
+        gameplayScreen.classList.remove('hidden');
+        preparaPartita();
+        matchInfo.textContent = `${gameState.selectedTeam} | ${gameState.difficulty}`;
+        avviaLoop();
+    });
 });
 
 musicSlider.addEventListener('input', (e) => {
@@ -1572,9 +1586,14 @@ sfxSlider.addEventListener('input', (e) => {
 
 // --- carte e rigore presidenziale: per ora solo segnaposto, li colleghiamo quando arrivano le regole ---
 function azionaCarta() {
-    mostraBanner('CARTA: IN ARRIVO', 1.4, false);
+    const p = partita;
+    if (!p || !p.carte || !p.carte.utente) { mostraBanner('NESSUNA CARTA', 1.4, false); return; }
+    if (p.ruota) { mostraBanner('CARTE NON VALIDE NELLA RUOTA', 1.8, false); return; }
+    if (p.carte.usataUtente) { mostraBanner('CARTA GIA USATA', 1.4, false); return; }
+    mostraBanner(p.carte.utente.nome + ': EFFETTO IN ARRIVO', 2, false);       // gli effetti li aggiungiamo con le regole delle carte
 }
 function azionaRigorePresidenziale() {
+    if (partita && partita.ruota) { mostraBanner('NON VALIDO NELLA RUOTA', 1.8, false); return; }
     mostraBanner('RIGORE PRES.: IN ARRIVO', 1.4, false);
 }
 
@@ -1963,14 +1982,16 @@ function etichettaFase(c) {
 }
 function avviaPartitaCampionato(m) {
     const c = campionato;
-    modalitaGioco = 'campionato';
-    configPartita = { casa: c.utente, ospite: (m.a === c.utente ? m.b : m.a), diff: c.diff };
-    partitaCampionato = { m: m, registrata: false };
-    campScreen.classList.add('hidden');
-    gameplayScreen.classList.remove('hidden');
-    preparaPartita();
-    matchInfo.textContent = etichettaFase(c) + ' | ' + c.diff;
-    avviaLoop();
+    mostraSceltaCarte(() => {                 // anche nel campionato si pesca la carta prima di ogni partita
+        modalitaGioco = 'campionato';
+        configPartita = { casa: c.utente, ospite: (m.a === c.utente ? m.b : m.a), diff: c.diff };
+        partitaCampionato = { m: m, registrata: false };
+        campScreen.classList.add('hidden');
+        gameplayScreen.classList.remove('hidden');
+        preparaPartita();
+        matchInfo.textContent = etichettaFase(c) + ' | ' + c.diff;
+        avviaLoop();
+    });
 }
 
 // il risultato della tua partita si registra appena finisce (così non si perde se chiudi la pagina)
@@ -2274,6 +2295,7 @@ function preparaTiroShootout() {
     const slot = ORDINE_SHOOTOUT[Math.floor(so.turno / 2) % ORDINE_SHOOTOUT.length];
     so.tiratore = (so.tiratoreFisso && so.tiratoreFisso.stato !== undefined) ? so.tiratoreFisso : so.sq.giocatori.find(q => q.slot === slot);
     so.portiere = avv.giocatori.find(q => q.slot === 0);
+    so.portiere.ruolo = 'POR';              // nello shootout difende in porta, anche se nella Ruota giocava in campo
     [squadraCasa, squadraOspite].forEach(sq => sq.giocatori.forEach(q => { q.stato = 'fuori'; }));
     mettiPallaAlCentro();                   // azzera anche gli stati dei giocatori
     const su = so.sq === squadraCasa;
@@ -2459,7 +2481,7 @@ function avviaFallo(fallosa, subito) {
     const p = partita;
     if (!p.falli) p.falli = { casa: 0, ospite: 0 };
     p.falli[squadraDi(fallosa) === squadraCasa ? 'casa' : 'ospite']++;
-    if (p.nIn === 1) avviaShootoutFallo(squadraDi(subito), subito);
+    if (p.nIn === 1 || p.ruotaN) avviaShootoutFallo(squadraDi(subito), subito);       // 1 contro 1 e Ruota: ogni fallo è uno shootout
     else avviaPunizione(squadraDi(subito), subito, subito.x, subito.y);
 }
 
@@ -2514,6 +2536,7 @@ function concludiShootoutFallo() {
     hudSOCache = '';
     p.nIn = so.nInOriginale;
     p.so = null;
+    applicaRuoliRuota();
     setGiocatoriInCampo(p.nIn, true);
     mettiPallaAlCentro();
     if (gol) {
@@ -2538,3 +2561,190 @@ function ripartenzaPortiere(sq) {
     gk.tenutaT = su ? 300 : 60;
     palla.tiroX = gk.x; palla.tiroY = gk.y; palla.ultimaSq = sq;
 }
+
+
+// =====================================================================
+// LA RUOTA (dal 20' al 23')
+// Al 20' compare la ruota: premi SPIN e gira. Esce 1 contro 1, 2 contro 2 o 3 contro 3 (Mondialito) e la modalità
+// vale per tutti e 3 i minuti. Giocano giocatori sorteggiati; non valgono gol doppio, carte e rigori presidenziali.
+// =====================================================================
+const MODALITA_RUOTA = [1, 2, 3];
+let DURATA_GIRO_MS = 4000;                 // quanto gira la ruota
+let ATTESA_DOPO_GIRO_MS = 1800;            // quanto si vede il risultato prima di iniziare
+let ruotaGradi = 0;
+let ruotaGirando = false;
+
+const ruotaOverlay = document.createElement('div');
+ruotaOverlay.id = 'ruota-overlay';
+ruotaOverlay.className = 'hidden';
+ruotaOverlay.innerHTML =
+    '<h2 class="gold-text">LA RUOTA</h2>' +
+    '<div id="ruota-box">' +
+    '<div id="ruota-puntatore"></div>' +
+    '<div id="ruota-disco">' +
+    '<span class="ruota-etichetta" style="--a:60deg;color:#ffd700">1v1</span>' +
+    '<span class="ruota-etichetta" style="--a:180deg;color:#000000">2v2</span>' +
+    '<span class="ruota-etichetta" style="--a:300deg;color:#ffffff">3v3</span>' +
+    '</div></div>' +
+    '<p id="ruota-risultato" class="messaggio-modale">&nbsp;</p>' +
+    '<button type="button" id="btn-ruota-spin" class="btn-gold">SPIN</button>';
+gameplayScreen.appendChild(ruotaOverlay);
+const ruotaDisco = document.getElementById('ruota-disco');
+const ruotaRisultato = document.getElementById('ruota-risultato');
+const btnRuotaSpin = document.getElementById('btn-ruota-spin');
+
+function mostraRuota() {
+    bannerAttivo = null;                    // niente avvisi della partita dietro alla ruota
+    ruotaGirando = false;
+    ruotaRisultato.innerHTML = '&nbsp;';
+    btnRuotaSpin.disabled = false;
+    btnRuotaSpin.classList.remove('hidden');
+    ruotaOverlay.classList.remove('hidden');
+}
+function nascondiRuota() {
+    ruotaOverlay.classList.add('hidden');
+}
+
+// forzato (solo per prove): 0, 1 o 2 per scegliere il risultato
+function girareRuota(forzato) {
+    if (ruotaGirando || !partita || !partita.attesaRuota) return;
+    ruotaGirando = true;
+    btnRuotaSpin.disabled = true;
+    const k = (forzato !== undefined) ? forzato : Math.floor(Math.random() * 3);
+    const centro = k * 120 + 60;                                  // centro del settore, in gradi dall'alto in senso orario
+    const spostamento = (Math.random() - 0.5) * 70;               // non si ferma sempre al centro del settore
+    const mancante = ((-(centro + spostamento) - ruotaGradi) % 360 + 360) % 360;
+    ruotaGradi += 360 * 5 + mancante;
+    ruotaDisco.style.transition = 'transform ' + (DURATA_GIRO_MS / 1000) + 's cubic-bezier(0.12, 0.6, 0.1, 1)';
+    ruotaDisco.style.transform = 'rotate(' + ruotaGradi + 'deg)';
+    setTimeout(() => {
+        const n = MODALITA_RUOTA[k];
+        ruotaRisultato.textContent = n + ' CONTRO ' + n;
+        setTimeout(() => { if (partita && partita.attesaRuota) applicaRuota(n); }, ATTESA_DOPO_GIRO_MS);
+    }, DURATA_GIRO_MS);
+}
+btnRuotaSpin.addEventListener('click', () => girareRuota());
+
+// rimescolamento uniforme (Fisher-Yates)
+function mescola(lista) {
+    const a = lista.slice();
+    for (let i = a.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+}
+
+// sorteggio dei giocatori: 1v1 un giocatore di movimento; 2v2 il portiere gioca spesso in campo; 3v3 tre su quattro
+function scegliSlotRuota(n) {
+    if (n === 1) return mescola([1, 2, 3]).slice(0, 1);             // i portieri non giocano nel 1 contro 1
+    if (n === 2) return Math.random() < 0.75 ? [0, mescola([1, 2, 3])[0]] : mescola([1, 2, 3]).slice(0, 2);
+    return mescola([0, 1, 2, 3]).slice(0, 3);
+}
+
+// un portiere che gioca in campo si comporta da giocatore di movimento (finita la Ruota torna portiere)
+function applicaRuoliRuota() {
+    const p = partita;
+    [['casa', squadraCasa], ['ospite', squadraOspite]].forEach(([chiave, sq]) => {
+        const gk = sq.giocatori.find(q => q.slot === 0);
+        if (!gk) return;
+        gk.ruolo = (p && p.ruotaN && p.selezioneRuota && p.selezioneRuota[chiave].includes(0)) ? 'DIF' : 'POR';
+    });
+}
+
+function applicaRuota(n) {
+    const p = partita;
+    p.ruotaN = n;
+    p.selezioneRuota = { casa: scegliSlotRuota(n), ospite: scegliSlotRuota(n) };
+    applicaRuoliRuota();
+    p.nIn = n;
+    p.attesaRuota = false;
+    nascondiRuota();
+    avviaCorsa();                                                  // si parte dalle aree come nel Mondialito
+    sceltaGiocatoreUtente();
+    mostraBanner(n + ' CONTRO ' + n + ' MONDIALITO', 3, true);
+}
+
+function terminaRuota() {
+    const p = partita;
+    p.ruotaN = 0;
+    p.selezioneRuota = null;
+    p.attesaRuota = false;
+    p.nIn = 4;
+    applicaRuoliRuota();
+}
+
+// =====================================================================
+// CARTE: prima della partita
+// Ci sono carte coperte: ne giri una e ti esce quella che puoi usare. All'avversario ne va una a caso, che non vedi.
+// ATTENZIONE: il mazzo qui sotto è PROVVISORIO (nomi e simboli di prova). Le carte vere si inseriscono in MAZZO_CARTE.
+// =====================================================================
+const CARTE_SUL_TAVOLO = 4;                 // quante carte coperte compaiono
+const SIMBOLI_CARTE = {
+    stella: '<svg viewBox="0 0 24 24"><polygon points="12,2 15,9 22,9.5 16.5,14 18.5,21.5 12,17.5 5.5,21.5 7.5,14 2,9.5 9,9" fill="#ffd700"/></svg>',
+    fulmine: '<svg viewBox="0 0 24 24"><polygon points="13,2 5,13 11,13 9,22 19,9 13,9" fill="#ffd700"/></svg>',
+    scudo: '<svg viewBox="0 0 24 24"><path d="M12 2 L21 5 V12 C21 17 17 20.5 12 22 C7 20.5 3 17 3 12 V5 Z" fill="#ffd700"/></svg>',
+    orologio: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" fill="none" stroke="#ffd700" stroke-width="2.5"/><path d="M12 6 V12 L16 14" fill="none" stroke="#ffd700" stroke-width="2.5"/></svg>',
+    bersaglio: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" fill="none" stroke="#ffd700" stroke-width="2.5"/><circle cx="12" cy="12" r="5" fill="none" stroke="#ffd700" stroke-width="2.5"/><circle cx="12" cy="12" r="1.8" fill="#ffd700"/></svg>'
+};
+const MAZZO_CARTE = [
+    { id: 'prova1', nome: 'CARTA A', simbolo: 'stella' },
+    { id: 'prova2', nome: 'CARTA B', simbolo: 'fulmine' },
+    { id: 'prova3', nome: 'CARTA C', simbolo: 'scudo' },
+    { id: 'prova4', nome: 'CARTA D', simbolo: 'orologio' },
+    { id: 'prova5', nome: 'CARTA E', simbolo: 'bersaglio' }
+];
+
+const carteOverlay = document.createElement('div');
+carteOverlay.id = 'carte-overlay';
+carteOverlay.className = 'hidden';
+document.body.appendChild(carteOverlay);
+
+function mostraSceltaCarte(dopo) {
+    carteInGioco = null;
+    const tavolo = mescola(MAZZO_CARTE).slice(0, Math.min(CARTE_SUL_TAVOLO, MAZZO_CARTE.length));
+    carteOverlay.innerHTML = '';
+    carteOverlay.appendChild(el('h1', 'gold-text', 'SCEGLI UNA CARTA'));
+    carteOverlay.appendChild(el('p', 'messaggio-modale', 'GIRA UNA CARTA PER SCOPRIRE QUELLA CHE USERAI'));
+    const griglia = el('div', 'carte-griglia');
+    const btnContinua = el('button', 'btn-gold hidden', 'CONTINUA');
+    btnContinua.type = 'button';
+    btnContinua.id = 'btn-carte-continua';
+    let scelta = false;
+    tavolo.forEach((carta, i) => {
+        const b = el('button', 'carta');
+        b.type = 'button';
+        b.innerHTML =
+            '<div class="carta-interna">' +
+            '<div class="carta-faccia carta-dorso"><span>?</span></div>' +
+            '<div class="carta-faccia carta-fronte">' + SIMBOLI_CARTE[carta.simbolo] + '<span class="carta-nome"></span></div>' +
+            '</div>';
+        b.querySelector('.carta-nome').textContent = carta.nome;
+        b.addEventListener('click', () => {
+            if (scelta) return;
+            scelta = true;
+            b.classList.add('girata');
+            const altre = tavolo.filter((_, j) => j !== i);
+            // all'avversario va una delle altre carte, a caso e senza che tu la veda
+            carteInGioco = { utente: carta, avversario: altre.length ? altre[Math.floor(Math.random() * altre.length)] : carta };
+            griglia.querySelectorAll('.carta').forEach(x => { if (x !== b) x.classList.add('spenta'); });
+            setTimeout(() => btnContinua.classList.remove('hidden'), 650);
+        });
+        griglia.appendChild(b);
+    });
+    carteOverlay.appendChild(griglia);
+    btnContinua.addEventListener('click', () => {
+        carteOverlay.classList.add('hidden');
+        if (dopo) dopo();
+    });
+    carteOverlay.appendChild(btnContinua);
+    carteOverlay.classList.remove('hidden');
+    carteOverlay.scrollTop = 0;
+}
+
+// tastiera: Invio o Spazio per far girare la ruota
+window.addEventListener('keydown', (e) => {
+    if (ruotaOverlay.classList.contains('hidden')) return;
+    const k = e.key.toLowerCase();
+    if (k === 'enter' || k === ' ') { e.preventDefault(); girareRuota(); }
+});
